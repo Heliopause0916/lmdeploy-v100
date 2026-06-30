@@ -10,6 +10,60 @@ from lmdeploy.serve.openai.protocol import ChatCompletionRequest, DeltaMessage
 ReasoningParserManager = Registry('reasoning_parser', locations=['lmdeploy.serve.openai.reasoning_parser'])
 
 
+def needs_leading_newline(text: str) -> bool:
+    """Check if the text needs a leading newline for proper Markdown structure.
+
+    Returns True if text starts with Markdown elements that require being on a
+    new line, such as:
+    - Table separator: |---|---|
+    - List items: - item, * item, 1. item
+    - Code blocks: ``` or ~~~
+    - Blockquotes: >
+    - Horizontal rules: ---, ***, ___
+
+    This is a shared utility function used by multiple reasoning parsers to
+    preserve Markdown structure when removing extra newlines.
+    """
+    if not text:
+        return False
+
+    # Check for table separator line: |---|---|
+    # Must validate it's actually a separator (only contains |, -, :, spaces)
+    if text.startswith('|'):
+        stripped_line = text.split('\n')[0].strip()
+        # Table separator row should only contain |, -, : and spaces
+        if all(c in '|-: ' for c in stripped_line) and '---' in stripped_line:
+            return True
+
+    stripped = text.lstrip()
+    if not stripped:
+        return False
+
+    # Check for list items: - item, * item, + item
+    if stripped.startswith(('- ', '* ', '+ ')):
+        return True
+
+    # Check for numbered list: 1. item (digit followed by . and space)
+    if stripped[0].isdigit():
+        dot_idx = stripped.find('. ')
+        if dot_idx > 0 and dot_idx < 5:
+            return True
+
+    # Check for code block: ``` or ~~~
+    if stripped.startswith(('```', '~~~')):
+        return True
+
+    # Check for blockquote: >
+    if stripped.startswith('>'):
+        return True
+
+    # Check for horizontal rule: ---, ***, ___ (at line start)
+    if stripped.startswith(('---', '***', '___')):
+        return True
+
+    return False
+
+
 class ReasoningParser:
 
     def __init__(self, tokenizer: object):

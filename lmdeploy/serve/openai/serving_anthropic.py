@@ -138,28 +138,37 @@ def _text_from_blocks(
             tool_input = getattr(block, 'input', None)
             thinking = getattr(block, 'thinking', None)
 
+        # Prefix with newline only if not the first block to avoid double newlines
+        prefix = '' if idx == 0 else '\n'
+
         if block_type == 'text':
             if text is None:
                 raise ValueError(
                     f"Missing `text` in `{field_name}` content block at index {idx}."
                 )
+            # Text blocks are appended as-is without prefix because they are
+            # plain content, not wrapped in [type]...[/type] markers like
+            # tool_result, tool_use, and thinking blocks. The prefix logic
+            # ensures proper separation between formatted blocks, while text
+            # blocks naturally follow the preceding content (including the
+            # trailing newline from formatted blocks).
             out.append(text)
         elif block_type == 'tool_result':
             result_text = _text_from_block_content(
                 content, field_name=f'{field_name}[{idx}].content'
             )
-            out.append(f'\n[tool_result id={tool_use_id or ""}]\n{result_text}\n[/tool_result]\n')
+            out.append(f'{prefix}[tool_result id={tool_use_id or ""}]\n{result_text}\n[/tool_result]\n')
         elif block_type == 'tool_use':
             tool_payload = _stringify_block_value(tool_input)
-            out.append(f'\n[tool_use name={tool_name or ""}]\n{tool_payload}\n[/tool_use]\n')
+            out.append(f'{prefix}[tool_use name={tool_name or ""}]\n{tool_payload}\n[/tool_use]\n')
         elif block_type == 'redacted_thinking':
             # Silently skip redacted_thinking blocks (they cannot be rendered)
             continue
         elif block_type == 'thinking':
             if thinking:
-                out.append(f'\n[thinking]\n{thinking}\n[/thinking]\n')
+                out.append(f'{prefix}[thinking]\n{thinking}\n[/thinking]\n')
         else:
-            out.append(f'\n[{block_type}]\n{_stringify_block_value(block)}\n[/{block_type}]\n')
+            out.append(f'{prefix}[{block_type}]\n{_stringify_block_value(block)}\n[/{block_type}]\n')
     return ''.join(out)
 
 

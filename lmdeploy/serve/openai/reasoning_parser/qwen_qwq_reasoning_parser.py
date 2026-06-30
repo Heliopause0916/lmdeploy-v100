@@ -4,7 +4,7 @@ from typing import Optional, Sequence, Tuple, Union
 
 from lmdeploy.serve.openai.protocol import ChatCompletionRequest, DeltaMessage
 
-from .reasoning_parser import ReasoningParser, ReasoningParserManager
+from .reasoning_parser import ReasoningParser, ReasoningParserManager, needs_leading_newline
 
 
 @ReasoningParserManager.register_module(name=['qwen-qwq', 'intern-s1'])
@@ -123,10 +123,27 @@ class QwenQwQReasoningParser(ReasoningParser):
 
         end_index = len(f'{self.think_start_token}{reasoning_content}{self.think_end_token}')
         final_output = model_output[end_index:]
+
+        # Remove leading newline, but preserve if needed for Markdown structure
         if reasoning_content.startswith('\n'):
-            reasoning_content = reasoning_content[1:]
+            reasoning_after_newline = reasoning_content[1:]
+            if reasoning_after_newline and needs_leading_newline(reasoning_after_newline):
+                reasoning_content = reasoning_after_newline
+            else:
+                reasoning_content = reasoning_after_newline
+
+        # Remove trailing newline for consistency
         if reasoning_content.endswith('\n'):
-            reasoning_content = reasoning_content[:-1]
+            reasoning_content = reasoning_content.removesuffix('\n')
+
+        # Handle content newline - preserve for Markdown structure
+        if final_output.startswith('\n'):
+            final_output_after_newline = final_output[1:]
+            if final_output_after_newline and needs_leading_newline(final_output_after_newline):
+                # Keep the newline for Markdown structure
+                pass
+            else:
+                final_output = final_output_after_newline
 
         if len(final_output) == 0:
             return reasoning_content, None

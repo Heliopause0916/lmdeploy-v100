@@ -5,15 +5,15 @@ from typing import Optional, Sequence, Tuple, Union
 from lmdeploy.serve.openai.protocol import ChatCompletionRequest, DeltaMessage
 
 from .deepseek_r1_reasoning_parser import DeepSeekR1ReasoningParser
-from .reasoning_parser import ReasoningParserManager
+from .reasoning_parser import ReasoningParserManager, needs_leading_newline
 
 
 @ReasoningParserManager.register_module(name='step3p5')
 class Step3p5ReasoningParser(DeepSeekR1ReasoningParser):
     """Reasoning parser for Step3p5 models.
 
-    Step3p5 usually starts generation inside an implicit ``<think>`` block and
-    only emits ``</think>`` when reasoning ends. It also tends to add one extra
+    Step3p5 usually starts generation inside an implicit ``<tool_call>`` block and
+    only emits ```` when reasoning ends. It also tends to add one extra
     newline immediately before and after the closing token.
     """
 
@@ -32,17 +32,31 @@ class Step3p5ReasoningParser(DeepSeekR1ReasoningParser):
         **kwargs,
     ) -> Union[DeltaMessage, None]:
         if delta_text.startswith(self.think_end_token):
-            self._pending_reasoning_newline = False
             content = delta_text[len(self.think_end_token):]
             if content.startswith('\n'):
-                content = content.removeprefix('\n')
+                content_after_newline = content[1:]
+                # Keep the newline if the content after it needs it for Markdown structure
+                if content_after_newline and needs_leading_newline(content_after_newline):
+                    pass  # Keep the newline, don't remove it
+                else:
+                    content = content_after_newline
+            self._pending_reasoning_newline = False
             return DeltaMessage(content=content)
 
         if previous_text.endswith(self.think_end_token) and delta_text:
             if delta_text == '\n':
+                # Check if we need to preserve this newline for the next delta
+                # We'll defer this decision to the next call
+                self._pending_reasoning_newline = True
                 return None
             if delta_text.startswith('\n'):
-                content = delta_text.removeprefix('\n')
+                content_after_newline = delta_text[1:]
+                # Keep the newline if the content needs it for Markdown structure
+                if needs_leading_newline(content_after_newline):
+                    content = delta_text  # Keep the newline
+                else:
+                    content = content_after_newline
+                self._pending_reasoning_newline = False
                 return DeltaMessage(content=content) if content else None
 
         ret = super().extract_reasoning_content_streaming(
@@ -87,9 +101,19 @@ class Step3p5ReasoningParser(DeepSeekR1ReasoningParser):
                     self._pending_reasoning_newline = True
 
         if content is not None:
-            self._pending_reasoning_newline = False
+            # Check if we need to restore a pending newline before this content
+            if self._pending_reasoning_newline:
+                if needs_leading_newline(content):
+                    content = '\n' + content
+                self._pending_reasoning_newline = False
+
             if self.think_end_token in delta_text and content.startswith('\n'):
-                content = content.removeprefix('\n')
+                content_after_newline = content[1:]
+                # Keep the newline if the content needs it for Markdown structure
+                if content_after_newline and needs_leading_newline(content_after_newline):
+                    pass  # Keep the newline
+                else:
+                    content = content_after_newline
 
         reasoning = reasoning or None
         content = content or None
@@ -112,5 +136,11 @@ class Step3p5ReasoningParser(DeepSeekR1ReasoningParser):
         if reasoning is not None:
             reasoning = reasoning.removesuffix('\n')
         if content is not None:
-            content = content.removeprefix('\n')
+            content_after_newline = content.lstrip('\n')
+            if content.startswith('\n'):
+                # Keep the newline if the content needs it for Markdown structure
+                if content_after_newline and needs_leading_newline(content_after_newline):
+                    content = '\n' + content_after_newline
+                else:
+                    content = content_after_newline
         return reasoning or None, content or None

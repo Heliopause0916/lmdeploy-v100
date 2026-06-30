@@ -4,7 +4,7 @@ from typing import Optional, Sequence, Tuple, Union
 
 from lmdeploy.serve.openai.protocol import ChatCompletionRequest, DeltaMessage
 
-from .reasoning_parser import ReasoningParser, ReasoningParserManager
+from .reasoning_parser import ReasoningParser, ReasoningParserManager, needs_leading_newline
 
 
 @ReasoningParserManager.register_module(name='minimax-m2')
@@ -79,10 +79,27 @@ class MiniMaxM2ReasoningParser(ReasoningParser):
         reasoning = model_output[start + len(self.think_start_token):end]
         content = model_output[end + len(self.think_end_token):]
 
+        # Remove leading newline, but preserve if needed for Markdown structure
         if reasoning.startswith('\n'):
-            reasoning = reasoning[1:]
+            reasoning_after_newline = reasoning[1:]
+            if reasoning_after_newline and needs_leading_newline(reasoning_after_newline):
+                reasoning = reasoning_after_newline  # Remove the newline, keep the one before would be redundant
+            else:
+                reasoning = reasoning_after_newline
+
+        # Remove trailing newline, but preserve if needed for Markdown structure
+        # (trailing newline handling is for consistency)
         if reasoning.endswith('\n'):
-            reasoning = reasoning[:-1]
+            reasoning = reasoning.removesuffix('\n')
+
+        # Handle content newline - preserve for Markdown structure
+        if content.startswith('\n'):
+            content_after_newline = content[1:]
+            if content_after_newline and needs_leading_newline(content_after_newline):
+                # Keep the newline for Markdown structure
+                pass
+            else:
+                content = content_after_newline
 
         return (reasoning if reasoning else None,
                 content if content else None)
