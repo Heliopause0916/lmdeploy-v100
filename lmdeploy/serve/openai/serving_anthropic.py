@@ -152,7 +152,10 @@ def _text_from_blocks(
         elif block_type == 'tool_use':
             tool_payload = _stringify_block_value(tool_input)
             out.append(f'\n[tool_use name={tool_name or ""}]\n{tool_payload}\n[/tool_use]\n')
-        elif block_type in ('thinking', 'redacted_thinking'):
+        elif block_type == 'redacted_thinking':
+            # Silently skip redacted_thinking blocks (they cannot be rendered)
+            continue
+        elif block_type == 'thinking':
             if thinking:
                 out.append(f'\n[thinking]\n{thinking}\n[/thinking]\n')
         else:
