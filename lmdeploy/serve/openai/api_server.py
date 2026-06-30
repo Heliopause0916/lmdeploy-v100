@@ -46,6 +46,8 @@ from lmdeploy.serve.openai.reasoning_parser.reasoning_parser import ReasoningPar
 from lmdeploy.serve.openai.tool_parser.tool_parser import ToolParser, ToolParserManager
 from lmdeploy.serve.openai.anthropic_protocol import (
     AnthropicContextManagement,
+    AnthropicModel,
+    AnthropicModelList,
     CountTokensRequest,
     CountTokensResponse,
     MessagesRequest,
@@ -967,6 +969,13 @@ async def messages_v1(request: MessagesRequest, raw_request: Request = None):
     Accepts requests in Anthropic Messages API format and translates them
     to the internal engine format for inference.
     """
+    # Validate anthropic-version header
+    if raw_request is not None:
+        anthropic_version = raw_request.headers.get('anthropic-version')
+        if not anthropic_version:
+            return create_anthropic_error(
+                400, 'Missing required header: anthropic-version')
+    
     # Check model name
     model_name = request.model
     adapter_name = None
@@ -1082,12 +1091,25 @@ async def messages_v1(request: MessagesRequest, raw_request: Request = None):
 
 
 @router.post('/v1/messages/count_tokens', dependencies=[Depends(check_api_key)])
-async def count_tokens_v1(request: CountTokensRequest):
+async def count_tokens_v1(request: CountTokensRequest, raw_request: Request = None):
     """Anthropic count_tokens endpoint.
 
     Returns the input token count for the given messages, processed through
     the chat template for accuracy (matching vLLM behaviour).
     """
+    # Validate anthropic-version header
+    if raw_request is not None:
+        anthropic_version = raw_request.headers.get('anthropic-version')
+        if not anthropic_version:
+            return create_anthropic_error(
+                400, 'Missing required header: anthropic-version')
+    
+    # Check model name
+    if request.model not in get_model_list():
+        return create_anthropic_error(
+            404, f"The model {request.model!r} does not exist.",
+            error_type='not_found_error')
+    
     try:
         # Build a minimal MessagesRequest to reuse translation logic
         dummy = MessagesRequest(
@@ -1128,8 +1150,23 @@ async def count_tokens_v1(request: CountTokensRequest):
             context_management=AnthropicContextManagement(
                 original_input_tokens=n_tokens),
         )
+    except ValueError as e:
+        return create_anthropic_error(400, str(e))
     except Exception as e:
         return create_anthropic_error(400, str(e))
+
+
+@router.get('/anthropic/v1/models', dependencies=[Depends(check_api_key)])
+async def list_anthropic_models():
+    """Anthropic-style model listing endpoint.
+    
+    Returns available models in Anthropic API format.
+    """
+    model_names = get_model_list()
+    models = [AnthropicModel(id=name, display_name=name) for name in model_names]
+    first_id = models[0].id if models else None
+    last_id = models[-1].id if models else None
+    return AnthropicModelList(data=models, first_id=first_id, last_id=last_id).model_dump()
 
 
 @router.post('/generate', dependencies=[Depends(check_api_key)])

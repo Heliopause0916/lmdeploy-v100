@@ -8,6 +8,10 @@ import json
 import uuid
 from typing import Any, AsyncGenerator, Dict, List, Optional, Tuple, Union
 
+# Note: shortuuid is used by the reference implementation for generating
+# tool_use IDs, but we use a simpler prefix strategy with uuid.
+# If more compact IDs are desired, add shortuuid as a dependency.
+
 from fastapi.responses import JSONResponse
 
 from lmdeploy.messages import GenerationConfig
@@ -43,6 +47,117 @@ def _ensure_toolu_prefix(tool_id: str) -> str:
     if tool_id.startswith('toolu_'):
         return tool_id
     return f'toolu_{tool_id}'
+
+
+def _safe_parse_tool_input(arguments: str | None) -> Dict[str, Any]:
+    """Safely parse tool_use arguments with fallback for invalid JSON.
+
+    From reference implementation: handles JSON parse failures gracefully
+    by returning a dict with 'raw_arguments' key containing the raw string.
+
+    Args:
+        arguments: JSON string from tool_use block, may be None or invalid.
+
+    Returns:
+        Parsed dict, or {'raw_arguments': raw_string} on parse failure,
+        or {} for None/empty input.
+    """
+    if not arguments:
+        return {}
+    try:
+        parsed = json.loads(arguments)
+    except json.JSONDecodeError:
+        return {'raw_arguments': arguments}
+    if isinstance(parsed, dict):
+        return parsed
+    return {'value': parsed}
+
+
+def _stringify_block_value(value: Any) -> str:
+    """Convert any block value to string representation."""
+    if value is None:
+        return ''
+    if isinstance(value, str):
+        return value
+    if hasattr(value, 'model_dump'):
+        value = value.model_dump()
+    return json.dumps(value, ensure_ascii=False)
+
+
+def _text_from_block_content(content: Any, field_name: str = 'content') -> str:
+    """Extract text from a block content field.
+
+    Handles None, string, list of blocks, or dict content.
+
+    Args:
+        content: The content to extract text from.
+        field_name: Field name for error context.
+
+    Returns:
+        Extracted text string.
+    """
+    if content is None:
+        return ''
+    if isinstance(content, str):
+        return content
+    if isinstance(content, list):
+        return _text_from_blocks(content, field_name=field_name)
+    return _stringify_block_value(content)
+
+
+def _text_from_blocks(
+    blocks: List[Any],
+    field_name: str = 'content',
+) -> str:
+    """Extract text from a list of content blocks.
+
+    Args:
+        blocks: List of content blocks.
+        field_name: Field name for error context.
+
+    Returns:
+        Concatenated text from all blocks.
+    """
+    out: List[str] = []
+    for idx, block in enumerate(blocks):
+        # Get block attributes, handling both dict and object forms
+        if isinstance(block, dict):
+            block_type = block.get('type')
+            text = block.get('text')
+            content = block.get('content')
+            tool_use_id = block.get('tool_use_id')
+            tool_name = block.get('name')
+            tool_input = block.get('input')
+            thinking = block.get('thinking')
+        else:
+            block_type = getattr(block, 'type', None)
+            text = getattr(block, 'text', None)
+            content = getattr(block, 'content', None)
+            tool_use_id = getattr(block, 'tool_use_id', None)
+            tool_name = getattr(block, 'name', None)
+            tool_input = getattr(block, 'input', None)
+            thinking = getattr(block, 'thinking', None)
+
+        if block_type == 'text':
+            if text is None:
+                raise ValueError(
+                    f"Missing `text` in `{field_name}` content block at index {idx}."
+                )
+            out.append(text)
+        elif block_type == 'tool_result':
+            result_text = _text_from_block_content(
+                content, field_name=f'{field_name}[{idx}].content'
+            )
+            out.append(f'\n[tool_result id={tool_use_id or ""}]\n{result_text}\n[/tool_result]\n')
+        elif block_type == 'tool_use':
+            tool_payload = _stringify_block_value(tool_input)
+            out.append(f'\n[tool_use name={tool_name or ""}]\n{tool_payload}\n[/tool_use]\n')
+        elif block_type in ('thinking', 'redacted_thinking'):
+            if thinking:
+                out.append(f'\n[thinking]\n{thinking}\n[/thinking]\n')
+        else:
+            out.append(f'\n[{block_type}]\n{_stringify_block_value(block)}\n[/{block_type}]\n')
+    return ''.join(out)
 
 
 def translate_messages_request(
@@ -133,6 +248,9 @@ def _translate_user_message(msg, openai_messages):
     """
     parts = []
     for block in msg.content:
+        # Handle dict-like blocks (from ContentBlockParam with extra='allow')
+        block_type = block.type if hasattr(block, 'type') else block.get('type', '')
+        
         if isinstance(block, TextBlock):
             parts.append({'type': 'text', 'text': block.text})
         elif isinstance(block, ImageBlock):
@@ -146,46 +264,41 @@ def _translate_user_message(msg, openai_messages):
                 'image_url': {'url': url},
             })
         elif isinstance(block, ToolResultBlock):
-            # Extract text content (fix #3: None → empty string)
-            if block.content is None:
-                content_text = ''
-            elif isinstance(block.content, str):
-                content_text = block.content
-            else:
-                # List of TextBlock / ImageBlock
-                text_parts = []
-                image_parts = []
-                for item in block.content:
-                    if isinstance(item, TextBlock):
-                        text_parts.append(item.text)
-                    elif isinstance(item, ImageBlock):
-                        image_parts.append(item)
-                content_text = ''.join(text_parts)
+            # Extract text content using _text_from_block_content for robust handling
+            # (fix #3: None → empty string, handles various content formats)
+            content_text = _text_from_block_content(block.content, field_name='tool_result.content')
 
-                # Fix #4: images inside tool_result → follow-up user message
-                if image_parts:
-                    openai_messages.append({
-                        'role': 'tool',
-                        'tool_call_id': block.tool_use_id,
-                        'content': content_text,
+            # Check for embedded images in tool_result content
+            image_parts = []
+            if isinstance(block.content, list):
+                for item in block.content:
+                    if isinstance(item, ImageBlock):
+                        image_parts.append(item)
+
+            # Fix #4: images inside tool_result → follow-up user message
+            if image_parts:
+                openai_messages.append({
+                    'role': 'tool',
+                    'tool_call_id': block.tool_use_id,
+                    'content': content_text,
+                })
+                # Inject a follow-up user message with the images
+                img_content = []
+                for img in image_parts:
+                    src = img.source
+                    if src.type == 'base64':
+                        u = f'data:{src.media_type};base64,{src.data}'
+                    else:
+                        u = src.url or ''
+                    img_content.append({
+                        'type': 'image_url',
+                        'image_url': {'url': u},
                     })
-                    # Inject a follow-up user message with the images
-                    img_content = []
-                    for img in image_parts:
-                        src = img.source
-                        if src.type == 'base64':
-                            u = f'data:{src.media_type};base64,{src.data}'
-                        else:
-                            u = src.url or ''
-                        img_content.append({
-                            'type': 'image_url',
-                            'image_url': {'url': u},
-                        })
-                    openai_messages.append({
-                        'role': 'user',
-                        'content': img_content,
-                    })
-                    continue
+                openai_messages.append({
+                    'role': 'user',
+                    'content': img_content,
+                })
+                continue
 
             openai_messages.append({
                 'role': 'tool',
@@ -195,6 +308,9 @@ def _translate_user_message(msg, openai_messages):
             continue
         elif isinstance(block, ThinkingBlock):
             parts.append({'type': 'text', 'text': block.thinking})
+        elif block_type == 'redacted_thinking':
+            # Silently skip redacted_thinking blocks (they cannot be rendered)
+            continue
         else:
             # ToolUseBlock in user message — treat as text
             parts.append({'type': 'text', 'text': str(block)})
@@ -223,6 +339,9 @@ def _translate_assistant_message(msg, openai_messages):
     tool_calls = []
 
     for block in msg.content:
+        # Handle dict-like blocks (from ContentBlockParam with extra='allow')
+        block_type = block.type if hasattr(block, 'type') else block.get('type', '')
+        
         if isinstance(block, TextBlock):
             text_parts.append(block.text)
         elif isinstance(block, ThinkingBlock):
@@ -235,6 +354,40 @@ def _translate_assistant_message(msg, openai_messages):
                 'function': {
                     'name': block.name,
                     'arguments': json.dumps(block.input),
+                },
+            })
+        elif block_type == 'redacted_thinking':
+            # Silently skip redacted_thinking blocks (they cannot be rendered)
+            continue
+        elif hasattr(block, 'thinking') and block_type == 'thinking':
+            # Handle dict-like thinking block from ContentBlockParam
+            thinking = block.thinking if hasattr(block, 'thinking') else block.get('thinking', '')
+            if thinking:
+                reasoning_parts.append(thinking)
+        elif hasattr(block, 'text') and block_type == 'text':
+            # Handle dict-like text block from ContentBlockParam
+            text = block.text if hasattr(block, 'text') else block.get('text', '')
+            if text:
+                text_parts.append(text)
+        elif hasattr(block, 'id') and block_type == 'tool_use':
+            # Handle dict-like tool_use block from ContentBlockParam
+            block_id = block.id if hasattr(block, 'id') else block.get('id', '')
+            block_name = block.name if hasattr(block, 'name') else block.get('name', '')
+            # Use _safe_parse_tool_input for robust parsing of input
+            block_input = block.input if hasattr(block, 'input') else block.get('input', {})
+            # input may already be a dict, or we need to serialize it
+            if isinstance(block_input, dict):
+                args_str = json.dumps(block_input)
+            else:
+                args_str = str(block_input) if block_input else '{}'
+            # Parse safely with fallback for invalid JSON
+            parsed_input = _safe_parse_tool_input(args_str)
+            tool_calls.append({
+                'id': block_id,
+                'type': 'function',
+                'function': {
+                    'name': block_name,
+                    'arguments': json.dumps(parsed_input),
                 },
             })
 
@@ -310,10 +463,8 @@ def build_messages_response(
                     else tc.get('function', {}).get('name', ''))
             args_str = (tc.function.arguments if hasattr(tc, 'function')
                         else tc.get('function', {}).get('arguments', '{}'))
-            try:
-                input_dict = json.loads(args_str)
-            except (json.JSONDecodeError, TypeError):
-                input_dict = {}
+            # Use _safe_parse_tool_input for robust parsing with fallback
+            input_dict = _safe_parse_tool_input(args_str)
             content.append(ToolUseBlock(
                 id=tool_id, name=name, input=input_dict))
 
@@ -360,18 +511,34 @@ async def anthropic_stream_generator(
 
     Fix #7: streaming errors emit an ``error`` event instead of being
     silently swallowed.
+
+    Improvement: message_start now includes actual input_tokens from
+    the first backend result (matching reference implementation).
     """
     msg_id = (request_id if request_id.startswith('msg_')
               else f'msg_{request_id}')
 
-    # Emit message_start with empty content
+    # Buffer the first result to populate usage in message_start event
+    # (matches reference implementation's approach)
+    result_iter = result_generator.__aiter__()
+    try:
+        first_res = await anext(result_iter)
+    except StopAsyncIteration:
+        first_res = None
+
+    # Emit message_start with actual token counts from first result
+    start_input_tokens = 0 if first_res is None else first_res.input_token_len
+    start_output_tokens = 0 if first_res is None else first_res.generate_token_len
     start_msg = MessagesResponse(
         id=msg_id,
         model=model,
         content=[],
         stop_reason=None,
         stop_sequence=None,
-        usage=AnthropicUsage(input_tokens=0, output_tokens=0),
+        usage=AnthropicUsage(
+            input_tokens=start_input_tokens,
+            output_tokens=start_output_tokens,
+        ),
     )
     yield _sse_event('message_start',
                      MessageStartEvent(message=start_msg).model_dump_json())
@@ -389,10 +556,17 @@ async def anthropic_stream_generator(
     current_text = ''
     previous_token_ids = []
     current_token_ids = []
-    final_res = None
+    final_res = first_res  # Start with first result if available
+
+    async def _results():
+        """Yield buffered first result then remaining results."""
+        if first_res is not None:
+            yield first_res
+        async for res in result_iter:
+            yield res
 
     try:
-        async for res in result_generator:
+        async for res in _results():
             final_res = res
             delta_text = res.response or ''
             delta_token_ids = (res.token_ids
@@ -580,14 +754,16 @@ _ERROR_TYPE_MAP = {
 }
 
 
-def create_anthropic_error(status_code: int, message: str) -> JSONResponse:
+def create_anthropic_error(status_code: int, message: str, error_type: Optional[str] = None) -> JSONResponse:
     """Return a JSONResponse with Anthropic error envelope.
 
     Args:
         status_code: HTTP status code (400, 404, 500, 529).
         message: Human-readable error description.
+        error_type: Optional explicit error type (e.g., 'not_found_error').
     """
-    error_type = _ERROR_TYPE_MAP.get(status_code, 'api_error')
+    if error_type is None:
+        error_type = _ERROR_TYPE_MAP.get(status_code, 'api_error')
     return JSONResponse(
         status_code=status_code,
         content=AnthropicErrorResponse(

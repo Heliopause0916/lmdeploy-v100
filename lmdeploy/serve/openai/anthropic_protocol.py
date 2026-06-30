@@ -6,7 +6,7 @@ Defines request/response schemas and SSE streaming event types for the
 """
 from typing import Any, Dict, List, Literal, Optional, Union
 
-from pydantic import BaseModel, Field, field_validator, model_validator
+from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
 # ---------------------------------------------------------------------------
 # Content block types (Task 1.1)
@@ -65,6 +65,29 @@ class ThinkingBlock(BaseModel):
     type: Literal['thinking'] = 'thinking'
     thinking: str
     signature: Optional[str] = None
+
+
+class ContentBlockParam(BaseModel):
+    """Permissive Anthropic input content block.
+
+    Claude Code may replay beta conversation history containing blocks such as
+    ``tool_use`` and ``tool_result``. The adapter decides how to render each
+    block into LMDeploy's text-only chat history.
+
+    This model allows extra fields (via ``extra='allow'``) to support
+    future block types like ``redacted_thinking`` without failing validation.
+    """
+    model_config = ConfigDict(extra='allow')
+
+    type: str
+    text: Optional[str] = None
+    thinking: Optional[str] = None
+    id: Optional[str] = None
+    name: Optional[str] = None
+    input: Optional[Any] = None
+    tool_use_id: Optional[str] = None
+    content: Optional[Union[str, List[Any], Dict[str, Any]]] = None
+    is_error: Optional[bool] = None
 
 
 # Discriminated union of all content block types.
@@ -290,3 +313,24 @@ class ErrorEvent(BaseModel):
     """Streaming error event."""
     type: Literal['error'] = 'error'
     error: AnthropicErrorDetail
+
+
+# ---------------------------------------------------------------------------
+# Models endpoint (Anthropic API)
+# ---------------------------------------------------------------------------
+
+
+class AnthropicModel(BaseModel):
+    """Anthropic-like model metadata."""
+    id: str
+    type: Literal['model'] = 'model'
+    display_name: str
+    created_at: Optional[int] = None
+
+
+class AnthropicModelList(BaseModel):
+    """Anthropic-like model listing response."""
+    data: List[AnthropicModel]
+    has_more: bool = False
+    first_id: Optional[str] = None
+    last_id: Optional[str] = None
